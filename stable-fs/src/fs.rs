@@ -21,6 +21,7 @@ pub use crate::runtime::types::{
     SrcIoVec, Whence,
 };
 pub use crate::storage::types::FileSize;
+pub use crate::storage::{ReclaimBudget, ReclaimOutcome};
 
 /// The main class implementing the API to work with the file system.
 pub struct FileSystem {
@@ -693,6 +694,16 @@ impl FileSystem {
         Ok(())
     }
 
+    pub fn remove_file_and_reclaim(
+        &mut self,
+        parent: Fd,
+        path: &str,
+        budget: ReclaimBudget,
+    ) -> Result<ReclaimOutcome, Error> {
+        self.remove_file(parent, path)?;
+        Ok(self.reclaim(budget))
+    }
+
     // Convenience method, create a new directory without opening it
     pub fn mkdir(&mut self, parent: Fd, path: &str, stat: FdStat, ctime: u64) -> Result<(), Error> {
         let dir = self.get_dir(parent)?;
@@ -747,6 +758,16 @@ impl FileSystem {
         self.put_dir(parent, dir);
 
         Ok(())
+    }
+
+    pub fn remove_dir_and_reclaim(
+        &mut self,
+        parent: Fd,
+        path: &str,
+        budget: ReclaimBudget,
+    ) -> Result<ReclaimOutcome, Error> {
+        self.remove_dir(parent, path)?;
+        Ok(self.reclaim(budget))
     }
 
     pub(crate) fn list_dir_internal(
@@ -826,6 +847,20 @@ impl FileSystem {
         self.remove_dir(parent, path)?;
 
         result
+    }
+
+    pub fn remove_recursive_and_reclaim(
+        &mut self,
+        parent: Fd,
+        path: &str,
+        budget: ReclaimBudget,
+    ) -> Result<ReclaimOutcome, Error> {
+        self.remove_recursive(parent, path)?;
+        Ok(self.reclaim(budget))
+    }
+
+    pub fn reclaim(&mut self, budget: ReclaimBudget) -> ReclaimOutcome {
+        self.storage.reclaim(budget)
     }
 
     // Create a hard link to an existing file.

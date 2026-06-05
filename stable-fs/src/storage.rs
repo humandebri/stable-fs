@@ -18,6 +18,60 @@ pub mod stable;
 pub mod transient;
 pub mod types;
 
+/// Budget for incremental reclaim work.
+///
+/// StableStorage stores V2 file contents in fixed-size chunks. Deleting or
+/// truncating files frees chunks immediately, but reclaiming chunk memory may
+/// require moving live chunks. The budget keeps that work bounded per call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReclaimBudget {
+    pub max_moved_chunks: u64,
+}
+
+impl ReclaimBudget {
+    pub fn none() -> Self {
+        Self {
+            max_moved_chunks: 0,
+        }
+    }
+
+    pub fn single_chunk() -> Self {
+        Self {
+            max_moved_chunks: 1,
+        }
+    }
+
+    pub fn limited(max_moved_chunks: u64) -> Self {
+        Self { max_moved_chunks }
+    }
+}
+
+/// Result of a reclaim attempt.
+///
+/// `reclaimed_pages > 0` means physical stable-memory shrink succeeded. With
+/// current ic-stable-structures releases that do not expose `Memory::shrink`,
+/// stable-fs can still compact and logically reuse tail chunks, but physical
+/// pages are reclaimed only with the `memory-shrink` feature and a compatible
+/// ic-stable-structures version.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReclaimOutcome {
+    pub freed_tail_chunks: u64,
+    pub moved_chunks: u64,
+    pub reclaimed_pages: u64,
+    pub remaining_free_chunks: u64,
+    pub done: bool,
+}
+
+impl ReclaimOutcome {
+    pub fn combine(&mut self, other: ReclaimOutcome) {
+        self.freed_tail_chunks += other.freed_tail_chunks;
+        self.moved_chunks += other.moved_chunks;
+        self.reclaimed_pages += other.reclaimed_pages;
+        self.remaining_free_chunks = other.remaining_free_chunks;
+        self.done = other.done;
+    }
+}
+
 /// Abstraction of the underlying storage layer.
 pub trait Storage {
     /// Get the root node ID of the storage.
@@ -104,4 +158,12 @@ pub trait Storage {
 
     // flush changes related to the node
     fn flush(&mut self, node: Node);
+
+    // Reclaim storage made free by deletes or truncates.
+    fn reclaim(&mut self, _budget: ReclaimBudget) -> ReclaimOutcome {
+        ReclaimOutcome {
+            done: true,
+            ..ReclaimOutcome::default()
+        }
+    }
 }
