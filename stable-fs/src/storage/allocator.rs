@@ -94,9 +94,36 @@ impl<M: Memory> ChunkPtrAllocator<M> {
         self.write_u64(AVAILABLE_CHUNKS_LEN_IDX, new_len);
     }
 
+    pub(crate) fn current_max_ptr(&self) -> u64 {
+        self.read_u64(MAX_PTR_IDX)
+    }
+
     #[cfg(test)]
     pub fn get_current_max_ptr(&self) -> u64 {
-        self.read_u64(MAX_PTR_IDX)
+        self.current_max_ptr()
+    }
+
+    pub(crate) fn available_chunk_count(&self) -> u64 {
+        self.get_len()
+    }
+
+    pub(crate) fn lowest_available_ptr(&self) -> Option<FileChunkPtr> {
+        let len = self.get_len();
+        let mut ret = None;
+
+        for i in 0..len {
+            let ptr = self.get_ptr(i);
+            ret = match ret {
+                None => Some(ptr),
+                Some(current) => Some(current.min(ptr)),
+            };
+        }
+
+        ret
+    }
+
+    fn set_current_max_ptr(&self, ptr: FileChunkPtr) {
+        self.write_u64(MAX_PTR_IDX, ptr);
     }
 
     fn get_next_max_ptr(&self) -> u64 {
@@ -114,6 +141,26 @@ impl<M: Memory> ChunkPtrAllocator<M> {
 
     fn set_ptr(&self, index: u64, value: u64) {
         self.write_u64(FIRST_PTR_IDX + index, value);
+    }
+
+    pub(crate) fn remove_available_ptr(&self, ptr: FileChunkPtr) -> bool {
+        let len = self.get_len();
+
+        for i in 0..len {
+            if self.get_ptr(i) != ptr {
+                continue;
+            }
+
+            let new_len = len - 1;
+            if i != new_len {
+                self.set_ptr(i, self.get_ptr(new_len));
+            }
+            self.set_len(new_len);
+
+            return true;
+        }
+
+        false
     }
 
     #[cfg(test)]
@@ -216,6 +263,26 @@ impl<M: Memory> ChunkPtrAllocator<M> {
         self.check_free(ptr);
 
         self.push_ptr(ptr);
+    }
+
+    pub(crate) fn release_free_tail_chunks(&mut self) -> u64 {
+        let chunk_size = self.chunk_size() as u64;
+        let mut released = 0;
+
+        loop {
+            let current_max_ptr = self.current_max_ptr();
+            if current_max_ptr < chunk_size {
+                return released;
+            }
+
+            let tail_ptr = current_max_ptr - chunk_size;
+            if !self.remove_available_ptr(tail_ptr) {
+                return released;
+            }
+
+            self.set_current_max_ptr(tail_ptr);
+            released += 1;
+        }
     }
 }
 

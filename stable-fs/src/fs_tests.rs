@@ -13,7 +13,7 @@ mod tests {
     use crate::test_utils::write_text_at_offset;
     use crate::{
         error::Error,
-        fs::{DstBuf, FdFlags, SrcBuf},
+        fs::{DstBuf, FdFlags, ReclaimBudget, SrcBuf},
         runtime::{
             structure_helpers::find_node,
             types::{FdStat, OpenFlags},
@@ -381,6 +381,29 @@ mod tests {
 
             assert_eq!(err, Error::NoSuchFileOrDirectory);
         }
+    }
+
+    #[test]
+    fn remove_file_and_reclaim_returns_reclaim_outcome() {
+        let mut fs = test_stable_fs_v2();
+        let root = fs.root_fd();
+
+        write_text_file(&mut fs, root, "test.txt", "test data", 1).unwrap();
+
+        let outcome = fs
+            .remove_file_and_reclaim(root, "test.txt", ReclaimBudget::none())
+            .unwrap();
+
+        assert!(outcome.freed_tail_chunks > 0);
+        assert_eq!(outcome.moved_chunks, 0);
+        assert!(!outcome.done);
+        assert!(outcome.remaining_free_chunks > 0);
+
+        let err = fs
+            .open(root, "test.txt", FdStat::default(), OpenFlags::empty(), 0)
+            .unwrap_err();
+
+        assert_eq!(err, Error::NoSuchFileOrDirectory);
     }
 
     #[test]

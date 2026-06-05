@@ -17,7 +17,11 @@ serde.workspace = true
 serde_bytes.workspace = true
 ciborium.workspace = true
 
+[features]
+# Enables physical stable memory shrink through ic-stable-structures::Memory::shrink.
+# Keep disabled until the ic-stable-structures release containing Memory::shrink is used.
+memory-shrink = []
+
 [dev-dependencies]
 candid.workspace = true
 pocket-ic.workspace = true
-

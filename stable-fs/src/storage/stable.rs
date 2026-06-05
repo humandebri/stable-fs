@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    Storage,
+    ReclaimBudget, ReclaimOutcome, Storage,
     allocator::ChunkPtrAllocator,
     chunk_iterator::ChunkV2Iterator,
     metadata_provider::MetadataProvider,
@@ -684,6 +684,124 @@ impl<M: Memory> StableStorage<M> {
 
         Ok(())
     }
+
+    fn reclaim_v2_chunks(&mut self, budget: ReclaimBudget) -> ReclaimOutcome {
+        let mut outcome = self.release_v2_tail_chunks();
+
+        while outcome.moved_chunks < budget.max_moved_chunks {
+            if !self.compact_v2_chunk_once() {
+                break;
+            }
+
+            outcome.moved_chunks += 1;
+            outcome.combine(self.release_v2_tail_chunks());
+        }
+
+        outcome.remaining_free_chunks = self.v2_filechunk.v2_allocator.available_chunk_count();
+        outcome.done = !self.has_v2_compaction_work();
+        outcome
+    }
+
+    fn release_v2_tail_chunks(&mut self) -> ReclaimOutcome {
+        let old_pages = self.v2_filechunk.v2_chunks.size();
+        let freed_tail_chunks = self.v2_filechunk.v2_allocator.release_free_tail_chunks();
+        let new_pages = self.v2_required_pages();
+        let pages_to_shrink = old_pages.saturating_sub(new_pages);
+
+        ReclaimOutcome {
+            freed_tail_chunks,
+            reclaimed_pages: self.shrink_v2_chunks_memory(pages_to_shrink),
+            remaining_free_chunks: self.v2_filechunk.v2_allocator.available_chunk_count(),
+            done: false,
+            ..ReclaimOutcome::default()
+        }
+    }
+
+    fn v2_required_pages(&self) -> u64 {
+        self.v2_filechunk
+            .v2_allocator
+            .current_max_ptr()
+            .div_ceil(WASM_PAGE_SIZE_IN_BYTES)
+    }
+
+    #[cfg(feature = "memory-shrink")]
+    fn shrink_v2_chunks_memory(&self, pages: u64) -> u64 {
+        if pages == 0 {
+            return 0;
+        }
+
+        if self.v2_filechunk.v2_chunks.shrink(pages) >= 0 {
+            pages
+        } else {
+            0
+        }
+    }
+
+    #[cfg(not(feature = "memory-shrink"))]
+    fn shrink_v2_chunks_memory(&self, _pages: u64) -> u64 {
+        0
+    }
+
+    fn compact_v2_chunk_once(&mut self) -> bool {
+        let Some(free_ptr) = self.v2_filechunk.v2_allocator.lowest_available_ptr() else {
+            return false;
+        };
+
+        let Some((live_key, live_ptr)) = self.highest_live_v2_chunk_above(free_ptr) else {
+            return false;
+        };
+
+        let chunk_size = self.chunk_size();
+        let mut chunk = vec![0; chunk_size];
+        self.v2_filechunk.v2_chunks.read(live_ptr, &mut chunk);
+        self.v2_filechunk.v2_chunks.write(free_ptr, &chunk);
+        self.v2_filechunk
+            .v2_chunks
+            .write(live_ptr, &ZEROES[..chunk_size]);
+
+        self.v2_filechunk.v2_chunk_ptr.insert(live_key, free_ptr);
+        self.v2_filechunk
+            .v2_allocator
+            .remove_available_ptr(free_ptr);
+        self.v2_filechunk.v2_allocator.free(live_ptr);
+        self.ptr_cache.clear();
+
+        true
+    }
+
+    fn has_v2_compaction_work(&self) -> bool {
+        self.v2_filechunk
+            .v2_allocator
+            .lowest_available_ptr()
+            .and_then(|free_ptr| self.highest_live_v2_chunk_above(free_ptr))
+            .is_some()
+    }
+
+    fn highest_live_v2_chunk_above(
+        &self,
+        free_ptr: FileChunkPtr,
+    ) -> Option<((Node, FileChunkIndex), FileChunkPtr)> {
+        let mut candidate = None;
+
+        for entry in self
+            .v2_filechunk
+            .v2_chunk_ptr
+            .range((0, 0)..(u64::MAX, MAX_FILE_CHUNK_COUNT))
+        {
+            let ptr = entry.value();
+            if ptr <= free_ptr {
+                continue;
+            }
+
+            candidate = match candidate {
+                None => Some((*entry.key(), ptr)),
+                Some((_key, current_ptr)) if ptr > current_ptr => Some((*entry.key(), ptr)),
+                Some(current) => Some(current),
+            };
+        }
+
+        candidate
+    }
 }
 
 impl<M: Memory> Storage for StableStorage<M> {
@@ -1126,6 +1244,10 @@ impl<M: Memory> Storage for StableStorage<M> {
     fn flush(&mut self, _node: Node) {
         // nothing to flush, the system immediately stores data on write
     }
+
+    fn reclaim(&mut self, budget: ReclaimBudget) -> ReclaimOutcome {
+        self.reclaim_v2_chunks(budget)
+    }
 }
 
 #[cfg(test)]
@@ -1449,6 +1571,49 @@ mod tests {
             .collect();
 
         assert_eq!(chunks.len(), 0);
+    }
+
+    #[test]
+    fn reclaim_without_budget_releases_free_v2_tail_chunks() {
+        let mut storage = StableStorage::new(DefaultMemoryImpl::default());
+        let node = new_file(&mut storage);
+
+        storage.write(node, 0, b"tail data").unwrap();
+
+        let max_ptr_before_delete = storage.v2_filechunk.v2_allocator.get_current_max_ptr();
+        storage.rm_file(node).unwrap();
+
+        let outcome = storage.reclaim(ReclaimBudget::none());
+
+        assert!(outcome.freed_tail_chunks > 0);
+        assert_eq!(outcome.moved_chunks, 0);
+        assert_eq!(outcome.reclaimed_pages, 0);
+        assert!(outcome.done);
+        assert!(storage.v2_filechunk.v2_allocator.get_current_max_ptr() < max_ptr_before_delete);
+    }
+
+    #[test]
+    fn reclaim_moves_one_live_v2_chunk_to_lower_free_ptr() {
+        let mut storage = StableStorage::new(DefaultMemoryImpl::default());
+        let chunk_size = storage.chunk_size() as FileSize;
+
+        let removed_node = new_file(&mut storage);
+        storage.write(removed_node, 0, b"removed").unwrap();
+
+        let live_node = new_file(&mut storage);
+        storage
+            .write(live_node, chunk_size * 2, b"live data")
+            .unwrap();
+
+        storage.rm_file(removed_node).unwrap();
+
+        let outcome = storage.reclaim(ReclaimBudget::single_chunk());
+
+        assert_eq!(outcome.moved_chunks, 1);
+
+        let mut buf = [0u8; 9];
+        storage.read(live_node, chunk_size * 2, &mut buf).unwrap();
+        assert_eq!(&buf, b"live data");
     }
 
     #[test]
